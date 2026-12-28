@@ -90,6 +90,14 @@ class FillCommand:
 
 
 @dataclasses.dataclass
+class CopyCommand:
+    """A byte copy between two static resource ranges of equal length."""
+    kind: str
+    source: TensorRange
+    target: TensorRange
+
+
+@dataclasses.dataclass
 class ConcurrentCommand:
     """A nested command group; the Rust runtime currently executes it sequentially."""
     kind: str
@@ -399,6 +407,8 @@ def command_ranges(command: Any) -> list[TensorRange]:
         return command.ranges
     if isinstance(command, FillCommand):
         return [command.target]
+    if isinstance(command, CopyCommand):
+        return [command.source, command.target]
     if isinstance(command, ConcurrentCommand):
         ranges: list[TensorRange] = []
         for child in command.commands:
@@ -429,11 +439,19 @@ def infer_external_roles(bindings: list[ResourceBinding], commands: list[Any]) -
 
 
 def apply_tensor_names(command: Any, bindings_by_arg: dict[str, ResourceBinding]) -> None:
+    if isinstance(command, ConcurrentCommand):
+        for child in command.commands:
+            apply_tensor_names(child, bindings_by_arg)
+        return
     for item in command_ranges(command):
         binding = bindings_by_arg.get(item.arg)
         if binding is None:
             raise StreamExtractionError(f"resource binding for {item.arg} was not found")
         item.tensor_name = binding_name(binding)
+    if isinstance(command, CopyCommand):
+        target = bindings_by_arg[command.target.arg]
+        if target.role not in {"output", "temporary"}:
+            raise StreamExtractionError(f"copy target {target.arg} is read-only")
 
 
 def value_name(value: ir.Value) -> str:
@@ -460,6 +478,27 @@ def resolve_ir_int(value: ir.Value) -> int | None:
         return ir.IntegerAttr(owner.attributes["value"]).value
     except ValueError:
         return None
+
+
+def parse_tensor_range(
+    resource: ir.Value, offset: ir.Value, length: ir.Value, access: str, label: str
+) -> TensorRange:
+    resolved_offset = resolve_ir_int(offset)
+    resolved_length = resolve_ir_int(length)
+    if resolved_offset is None or resolved_length is None:
+        raise StreamExtractionError(
+            f"dynamic {label} range {value_name(offset)} for {value_name(length)} is unsupported"
+        )
+    return TensorRange(
+        access=access,
+        arg=value_name(resource),
+        kind=resource_kind(resource),
+        tensor_name="",
+        offset_expr=value_name(offset),
+        offset=resolved_offset,
+        length_expr=value_name(length),
+        length=resolved_length,
+    )
 
 
 def source_line(operation: ir.Operation) -> int | None:
@@ -789,7 +828,7 @@ class StructuredStreamParser:
         )
 
     def _parse_command_block(self, block: ir.Block) -> list[Any]:
-        """Accept dispatch, fill and nested concurrent groups; reject other operations."""
+        """Accept dispatch, fill, copy and nested concurrent groups."""
         commands: list[Any] = []
         for operation in block.operations:
             name = operation.operation.name
@@ -799,6 +838,8 @@ class StructuredStreamParser:
                 commands.append(self._parse_dispatch(operation))
             elif name == "stream.cmd.fill":
                 commands.append(self._parse_fill(operation))
+            elif name == "stream.cmd.copy":
+                commands.append(self._parse_copy(operation))
             elif name == "stream.cmd.concurrent":
                 if len(operation.body.blocks) != 1:
                     raise StreamExtractionError(
@@ -849,23 +890,9 @@ class StructuredStreamParser:
                 raise StreamExtractionError(
                     f"unsupported resource access flag {access_value}"
                 )
-            resolved_offset = resolve_ir_int(offset)
-            resolved_length = resolve_ir_int(length)
-            if resolved_offset is None or resolved_length is None:
-                raise StreamExtractionError(
-                    "dynamic resource range "
-                    f"{value_name(offset)} for {value_name(length)} is unsupported"
-                )
             ranges.append(
-                TensorRange(
-                    access=access_names[access_value],
-                    arg=value_name(resource),
-                    kind=resource_kind(resource),
-                    tensor_name="",
-                    offset_expr=value_name(offset),
-                    offset=resolved_offset,
-                    length_expr=value_name(length),
-                    length=resolved_length,
+                parse_tensor_range(
+                    resource, offset, length, access_names[access_value], "resource"
                 )
             )
 
@@ -890,37 +917,39 @@ class StructuredStreamParser:
     def _parse_fill(self, operation: stream.CmdFillOp) -> FillCommand:
         """Resolve a constant fill value and static target byte range."""
         value = operation.value
-        target = operation.target
-        offset = operation.target_offset
-        length = operation.target_length
         resolved_value = resolve_ir_int(value)
-        resolved_offset = resolve_ir_int(offset)
-        resolved_length = resolve_ir_int(length)
         if resolved_value is None:
             raise StreamExtractionError(
                 f"dynamic fill value {value_name(value)} is unsupported"
-            )
-        if resolved_offset is None or resolved_length is None:
-            raise StreamExtractionError(
-                "dynamic fill range "
-                f"{value_name(offset)} for {value_name(length)} is unsupported"
             )
         return FillCommand(
             kind="fill",
             value_expr=value_name(value),
             value=resolved_value,
             value_type=str(value.type),
-            target=TensorRange(
-                access="wo",
-                arg=value_name(target),
-                kind=resource_kind(target),
-                tensor_name="",
-                offset_expr=value_name(offset),
-                offset=resolved_offset,
-                length_expr=value_name(length),
-                length=resolved_length,
+            target=parse_tensor_range(
+                operation.target, operation.target_offset, operation.target_length, "wo", "fill"
             ),
         )
+
+    def _parse_copy(self, operation: stream.CmdCopyOp) -> CopyCommand:
+        source = parse_tensor_range(
+            operation.source, operation.source_offset, operation.length, "ro", "copy"
+        )
+        target = parse_tensor_range(
+            operation.target, operation.target_offset, operation.length, "wo", "copy"
+        )
+        for item, size in ((source, operation.source_size), (target, operation.target_size)):
+            capacity = resolve_ir_int(size)
+            if capacity is None:
+                raise StreamExtractionError(f"dynamic copy size {value_name(size)} is unsupported")
+            if item.offset < 0 or item.length < 0 or item.offset + item.length > capacity:
+                raise StreamExtractionError(
+                    f"copy range {item.arg}[{item.offset} for {item.length}] exceeds size {capacity}"
+                )
+        if source.arg == target.arg and abs(source.offset - target.offset) < source.length:
+            raise StreamExtractionError(f"overlapping copy ranges on {source.arg} are unsupported")
+        return CopyCommand(kind="copy", source=source, target=target)
 
     def parse(self) -> tuple[list[CmdExecute], dict[str, ConstantBlob]]:
         executes = [
@@ -988,32 +1017,35 @@ def render_workspace_initializer(binding: ResourceBinding) -> str:
     return f"{name}: Aligned([0; {binding.size}]),"
 
 
+def render_buffer(
+    item: TensorRange,
+    workspace_names: frozenset[str],
+    external_roles: dict[str, str] | None,
+) -> str:
+    """Reference workspace, input, output or constant storage without copying it."""
+    if item.offset is None or item.length is None:
+        raise StreamExtractionError(
+            f"unresolved tensor range {item.arg}: {item.offset_expr} for {item.length_expr}"
+        )
+    storage_name = const_ident(item.tensor_name)
+    role = (external_roles or {}).get(item.tensor_name)
+    if item.tensor_name in workspace_names:
+        return f"(*workspace.{storage_name}).to_buffer_mut()"
+    if role in {"input", "output"}:
+        return role
+    return f"(*{storage_name}).to_buffer_ref()"
+
+
 def render_tensor_range(
     item: TensorRange,
     workspace_names: frozenset[str] = frozenset(),
     external_roles: dict[str, str] | None = None,
 ) -> str:
-    """Reference workspace, input, output or constant storage without copying it."""
     access = {"ro": "Ro", "wo": "Wo", "rw": "Rw"}.get(item.access, "Unknown")
-    if item.offset is None or item.length is None:
-        raise StreamExtractionError(
-            f"unresolved tensor range {item.arg}: {item.offset_expr} for {item.length_expr}"
-        )
-    offset = item.offset
-    length = item.length
-    storage_name = const_ident(item.tensor_name)
-    role = (external_roles or {}).get(item.tensor_name)
-    if item.tensor_name in workspace_names:
-        storage = f"(*workspace.{storage_name}).to_buffer_mut()"
-    elif role == "input":
-        storage = "input"
-    elif role == "output":
-        storage = "output"
-    else:
-        storage = f"(*{storage_name}).to_buffer_ref()"
+    storage = render_buffer(item, workspace_names, external_roles)
     return (
         f"AnyBufferRange {{ buffer: {storage}.into(), access: Access::{access}, "
-        f"offset: {offset}, length: {length} }}"
+        f"offset: {item.offset}, length: {item.length} }}"
     )
 
 
@@ -1023,7 +1055,7 @@ def render_command(
     workspace_names: frozenset[str] = frozenset(),
     external_roles: dict[str, str] | None = None,
 ) -> list[str]:
-    """Emit synchronous runtime calls in source order; propagate dispatch/fill errors."""
+    """Emit synchronous runtime calls in source order and propagate errors."""
     out: list[str] = []
     if isinstance(command, DispatchCall):
         if (
@@ -1050,6 +1082,19 @@ def render_command(
             raise StreamExtractionError(f"unresolved fill value {command.value_expr}")
         rendered = render_tensor_range(command.target, workspace_names, external_roles)
         out.append(f"{indent}unsafe {{ fill({rendered}, {command.value})?; }}")
+    elif isinstance(command, CopyCommand):
+        source = render_buffer(command.source, workspace_names, external_roles)
+        target = render_buffer(command.target, workspace_names, external_roles)
+        out.append(f"{indent}unsafe {{")
+        if command.source.arg == command.target.arg:
+            # Derive both pointers from one mutable borrow of the workspace field.
+            out.append(f"{indent}    let buffer = {target};")
+            source = target = "buffer"
+        out.append(
+            f"{indent}    copy({source}.into(), {command.source.offset}, "
+            f"{target}, {command.target.offset}, {command.source.length})?;"
+        )
+        out.append(f"{indent}}}")
     elif isinstance(command, ConcurrentCommand):
         out.append(f"{indent}concurrent(|| {{")
         for child in command.commands:

@@ -15,7 +15,7 @@ mod metadata;
 mod iree;
 
 pub use buffer::{
-    concurrent, fill, Access, AnyBuffer, AnyBufferRange, Buffer, BufferMut, BufferRange,
+    concurrent, copy, fill, Access, AnyBuffer, AnyBufferRange, Buffer, BufferMut, BufferRange,
     BufferSource,
 };
 

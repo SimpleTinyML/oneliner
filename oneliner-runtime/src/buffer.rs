@@ -192,23 +192,7 @@ impl AnyBufferRange {
         offset: usize,
         length: usize,
     ) -> Result<Self, Error> {
-        let buffer_len = buffer.len();
-
-        let end = offset
-            .checked_add(length)
-            .ok_or(Error::BufferRangeOutOfBounds {
-                offset,
-                length,
-                capacity: buffer_len,
-            })?;
-
-        if end > buffer_len {
-            return Err(Error::BufferRangeOutOfBounds {
-                offset,
-                length,
-                capacity: buffer_len,
-            });
-        }
+        check_bounds(buffer.len(), offset, length)?;
 
         let access_valid = matches!(
             (buffer, access),
@@ -235,6 +219,52 @@ impl AnyBufferRange {
             length,
         })
     }
+}
+
+fn check_bounds(capacity: usize, offset: usize, length: usize) -> Result<(), Error> {
+    if offset > capacity || length > capacity - offset {
+        return Err(Error::BufferRangeOutOfBounds {
+            offset,
+            length,
+            capacity,
+        });
+    }
+    Ok(())
+}
+
+/// Copies `length` bytes between two buffer subranges.
+///
+/// # Safety
+///
+/// Both descriptors must describe live allocations of their declared sizes.
+/// The source range must be readable and the target range writable, with
+/// no conflicting accesses during the copy.
+///
+/// # Errors
+///
+/// Returns [`Error::BufferRangeOutOfBounds`] if either range exceeds its
+/// descriptor's capacity. Both ranges are checked before any bytes are written.
+pub unsafe fn copy(
+    source: AnyBuffer,
+    source_offset: usize,
+    target: BufferMut,
+    target_offset: usize,
+    length: usize,
+) -> Result<(), Error> {
+    check_bounds(source.len(), source_offset, length)?;
+    check_bounds(target.len, target_offset, length)?;
+    let src = match source {
+        AnyBuffer::Ref(buffer) => buffer.ptr,
+        AnyBuffer::Mut(buffer) => buffer.ptr.cast_const(),
+    };
+    unsafe {
+        core::ptr::copy(
+            src.add(source_offset),
+            target.ptr.add(target_offset),
+            length,
+        );
+    }
+    Ok(())
 }
 
 /// Runs a group of generated commands sequentially.
@@ -315,6 +345,35 @@ mod tests {
             len: capacity,
         }
         .into()
+    }
+
+    #[test]
+    fn copies_only_the_requested_bytes() {
+        let input = [1_u8, 2, 3, 4];
+        let mut output = [0_u8; 6];
+        let source = Buffer::new(input.as_ptr(), input.len());
+        let target = BufferMut::new(output.as_mut_ptr(), output.len());
+        unsafe {
+            copy(source.into(), 1, target, 2, 2).unwrap();
+            copy(target.into(), 2, target, 4, 2).unwrap();
+            copy(source.into(), input.len(), target, output.len(), 0).unwrap();
+        }
+        assert_eq!(output, [0, 0, 2, 3, 2, 3]);
+    }
+
+    #[test]
+    fn checks_both_copy_ranges_before_writing() {
+        let input = [1_u8; 4];
+        let mut output = [0_u8; 4];
+        let source = Buffer::new(input.as_ptr(), input.len());
+        let target = BufferMut::new(output.as_mut_ptr(), output.len());
+        for (src, dst) in [(3, 0), (0, 3), (usize::MAX, 0), (0, usize::MAX)] {
+            assert!(matches!(
+                unsafe { copy(source.into(), src, target, dst, 2) },
+                Err(Error::BufferRangeOutOfBounds { .. })
+            ));
+        }
+        assert_eq!(output, [0; 4]);
     }
 
     #[test]
