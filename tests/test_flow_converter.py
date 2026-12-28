@@ -17,6 +17,10 @@ DISPATCH = """      stream.cmd.dispatch @main_dispatch_0::@static::@main_dispatc
         ro %arg1[%c0 for %c8] : !stream.resource<external>{%c8},
         wo %arg2[%c0 for %c8] : !stream.resource<external>{%c8}
       }"""
+COPY = (
+    "      stream.cmd.copy %arg1[%c2], %arg2[%c0], %c2 : "
+    "!stream.resource<external>{%c8} -> !stream.resource<external>{%c8}"
+)
 SPEC = importlib.util.spec_from_file_location("oneliner_flow_converter", SCRIPT)
 CONVERTER = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = CONVERTER
@@ -79,18 +83,92 @@ class FlowConverterTests(unittest.TestCase):
 
     def test_structured_parser_rejects_unknown_commands(self):
         text = FIXTURE.read_text(encoding="utf-8")
-        copy = (
-            '      "stream.cmd.copy"(%arg1, %c8, %c0, %arg2, %c8, %c0, %c8) '
-            ": (!stream.resource<external>, index, index, "
-            "!stream.resource<external>, index, index, index) -> ()"
-        )
+        discard = "      stream.cmd.discard %arg2[%c0 for %c8] : !stream.resource<external>{%c8}"
         self.assertIn(DISPATCH, text)
 
         with self.assertRaisesRegex(
             CONVERTER.StreamExtractionError,
-            "unsupported command operation stream.cmd.copy",
+            "unsupported command operation stream.cmd.discard",
         ):
-            CONVERTER.parse_cmd_executes(text.replace(DISPATCH, copy, 1))
+            CONVERTER.parse_cmd_executes(text.replace(DISPATCH, discard, 1))
+
+    def test_copy_preserves_byte_ranges_and_binding_roles(self):
+        text = FIXTURE.read_text(encoding="utf-8").replace(DISPATCH, COPY, 1)
+        executes, blobs = CONVERTER.parse_cmd_executes(text)
+        copy = executes[0].commands[0]
+        self.assertIsInstance(copy, CONVERTER.CopyCommand)
+        self.assertEqual(
+            [(r.tensor_name, r.access, r.offset, r.length) for r in CONVERTER.command_ranges(copy)],
+            [("input_arg1", "ro", 2, 2), ("output_arg2", "wo", 0, 2)],
+        )
+        rendered = CONVERTER.render_rust(executes, blobs)
+        self.assertIn("copy(input.into(), 2, output, 0, 2)?;", rendered)
+
+    def test_copy_through_workspace_infers_roles_and_reuses_one_borrow(self):
+        text = """module {
+  util.func private @copy(%src: !stream.resource<external>, %dst: !stream.resource<external>, %tmp: !stream.resource<transient>) {
+    %c0 = arith.constant 0 : index
+    %c4 = arith.constant 4 : index
+    %c8 = arith.constant 8 : index
+    %t = stream.cmd.execute with(
+        %src as %a: !stream.resource<external>{%c4},
+        %dst as %b: !stream.resource<external>{%c4},
+        %tmp as %c: !stream.resource<transient>{%c8}) {
+      stream.cmd.copy %a[%c0], %c[%c0], %c4 : !stream.resource<external>{%c4} -> !stream.resource<transient>{%c8}
+      stream.cmd.copy %c[%c0], %c[%c4], %c4 : !stream.resource<transient>{%c8} -> !stream.resource<transient>{%c8}
+      stream.cmd.copy %c[%c4], %b[%c0], %c4 : !stream.resource<transient>{%c8} -> !stream.resource<external>{%c4}
+    } => !stream.timepoint
+    util.return
+  }
+}"""
+        executes, blobs = CONVERTER.parse_cmd_executes(text)
+        self.assertEqual(
+            [binding.role for binding in executes[0].resources],
+            ["input", "output", "temporary"],
+        )
+        rendered = CONVERTER.render_rust(executes, blobs)
+        self.assertEqual(rendered.count(".to_buffer_mut()"), 3)
+        self.assertIn("copy(buffer.into(), 0, buffer, 4, 4)?;", rendered)
+
+    def test_concurrent_dispatch_and_copy_render_in_order(self):
+        copy = COPY.replace("%arg1[%c2], %arg2[%c0]", "%arg1[%c0], %arg2[%c2]")
+        commands = f"      stream.cmd.concurrent {{\n{DISPATCH}\n{copy}\n      }}"
+        text = FIXTURE.read_text(encoding="utf-8").replace(DISPATCH, commands, 1)
+        executes, blobs = CONVERTER.parse_cmd_executes(text)
+        rendered = CONVERTER.render_rust(executes, blobs)
+        self.assertLess(rendered.index("concurrent(||"), rendered.index("try_dispatch("))
+        self.assertLess(
+            rendered.index("try_dispatch("), rendered.index("copy(input.into(), 0, output, 2, 2)?;")
+        )
+
+    def test_copy_rejects_dynamic_ranges(self):
+        text = FIXTURE.read_text(encoding="utf-8").replace(
+            "@main(%arg0: !hal.buffer_view)",
+            "@main(%arg0: !hal.buffer_view, %dynamic: index)",
+            1,
+        )
+        for operand, dynamic in [
+            ("%arg1[%c2]", "%arg1[%dynamic]"),
+            ("%arg2[%c0]", "%arg2[%dynamic]"),
+            (", %c2 :", ", %dynamic :"),
+        ]:
+            with self.subTest(operand=operand), self.assertRaisesRegex(
+                CONVERTER.StreamExtractionError, "dynamic copy range"
+            ):
+                CONVERTER.parse_cmd_executes(text.replace(DISPATCH, COPY.replace(operand, dynamic)))
+
+    def test_copy_rejects_invalid_ranges_and_read_only_targets(self):
+        text = FIXTURE.read_text(encoding="utf-8")
+        for copy, message in [
+            (COPY.replace("%arg1[%c2]", "%arg1[%c8]"), "exceeds size"),
+            (COPY.replace("%arg2[%c0]", "%arg2[%c8]"), "exceeds size"),
+            (COPY.replace("%arg2", "%arg1"), "read-only"),
+            (COPY.replace("%arg1[%c2]", "%arg2[%c0]"), "overlapping copy"),
+        ]:
+            with self.subTest(copy=copy), self.assertRaisesRegex(
+                CONVERTER.StreamExtractionError, message
+            ):
+                CONVERTER.parse_cmd_executes(text.replace(DISPATCH, copy, 1))
 
     def test_structured_parser_parses_concurrent_fill(self):
         text = FIXTURE.read_text(encoding="utf-8").replace(

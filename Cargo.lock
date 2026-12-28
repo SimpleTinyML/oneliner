@@ -759,7 +759,6 @@ name = "oneliner-std-e2e-tests"
 version = "0.0.0"
 dependencies = [
  "oneliner",
- "oneliner-axon",
  "oneliner-profiler",
 ]
 

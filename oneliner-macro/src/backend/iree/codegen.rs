@@ -146,7 +146,7 @@ pub(super) fn expand(input_struct: ItemStruct, artifacts: IreeArtifacts) -> Toke
         )]
         mod #module_ident {
             use ::oneliner::runtime::{
-                concurrent, dispatch_fn_from_library, fill, try_dispatch, Access, Aligned,
+                concurrent, copy, dispatch_fn_from_library, fill, try_dispatch, Access, Aligned,
                 AlignedType, AnyBufferRange, Buffer, BufferMut, BufferSource, Error,
                 iree_hal_executable_environment_v0_t, iree_hal_executable_library_header_t,
                 iree_hal_executable_library_query_fn_t,
